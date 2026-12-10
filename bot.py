@@ -9,7 +9,7 @@ import requests
 
 # --- تنظیمات اصلی ---
 # آدرس کامل Request URL مربوط به transactions?pool=... را اینجا قرار دهید
-TRANSACTIONS_API_URL = "https://swap.dot0ne.online/api/transactions?pool=0xa7b6dae7..."
+TRANSACTIONS_API_URL = "https://swap.dot0ne.online/api/dotone/transactions?pool=0xa7b6dae73a339e33f2b583a2c71672f3dd279cac&limit=20"
 
 # برای اجرا روی GitHub Actions مقدار False باشد
 # برای اجرای لحظه‌ای روی کامپیوتر یا سرور (هر ۱۵ ثانیه) مقدار True بگذارید

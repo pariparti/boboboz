@@ -12,7 +12,7 @@ import requests
 TRANSACTIONS_API_URL = "https://swap.dot0ne.online/api/dotone/transactions?pool=0xa7b6dae73a339e33f2b583a2c71672f3dd279cac&limit=20"
 
 # برای GitHub Actions روی False بماند؛ برای اجرای لحظه‌ای روی کامپیوتر/سرور True بگذارید
-LIVE_LOOP = False
+LIVE_LOOP = True
 POLL_INTERVAL_SECONDS = 15
 
 SITE_URL = "https://swap.dot0ne.online/trade"

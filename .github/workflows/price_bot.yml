@@ -1,8 +1,6 @@
 name: DOTO Live Trades Bot
 
 on:
-  schedule:
-    - cron: '*/5 * * * *'
   workflow_dispatch:
 
 permissions:

@@ -7,7 +7,7 @@ import requests
 
 # --- تنظیمات اصلی ---
 # آدرس کامل Request URL که از تب Headers برای price-history?range=24h کپی کردید
-API_URL = "https://swap.dot0ne.online/api/price-history?range=24h"
+API_URL = "https://swap.dot0ne.online/api/dotone/v3/pool/0xa7b6dae73a339e33f2b583a2c71672f3dd279cac/price-history?range=24h"
 
 # تنظیمات اختیاری: اگر تشخیص خودکار خطا داد، نام کلیدهای دقیق JSON را اینجا بنویسید
 LIST_KEY = ""   # مثال: "data" یا "history" (اگر خود JSON مستقیماً لیست است، خالی بگذارید)

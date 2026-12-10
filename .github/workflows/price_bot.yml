@@ -1,12 +1,15 @@
-name: DOTO Price Bot
+name: DOTO Live Trades Bot
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  send-price:
+  send-trades:
     runs-on: ubuntu-latest
 
     steps:
@@ -18,14 +21,23 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install dependencies and browser
-        run: |
-          pip install -r requirements.txt
-          playwright install chromium
-          playwright install-deps chromium
+      - name: Install dependencies
+        run: pip install -r requirements.txt
 
-      - name: Run price bot
+      - name: Run trade bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
         run: python bot.py
+
+      - name: Save last transaction ID
+        run: |
+          if [ -f last_tx.txt ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add last_tx.txt
+            if ! git diff --cached --quiet; then
+              git commit -m "Update last_tx.txt [skip ci]"
+              git push
+            fi
+          fi

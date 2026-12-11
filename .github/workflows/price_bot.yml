@@ -1,4 +1,4 @@
-name: DOTO Live Trades Bot
+name: DOTO Live Price Bot
 
 on:
   workflow_dispatch:
@@ -6,8 +6,12 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: doto-price-bot
+  cancel-in-progress: false
+
 jobs:
-  send-trades:
+  send-price:
     runs-on: ubuntu-latest
 
     steps:
@@ -22,20 +26,20 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run trade bot
+      - name: Run price bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
         run: python bot.py
 
-      - name: Save last transaction ID
+      - name: Save last price state
         run: |
-          if [ -f last_tx.txt ]; then
+          if [ -f last_price.json ]; then
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add last_tx.txt
+            git add last_price.json
             if ! git diff --cached --quiet; then
-              git commit -m "Update last_tx.txt [skip ci]"
+              git commit -m "Update last_price.json [skip ci]"
               git push
             fi
           fi

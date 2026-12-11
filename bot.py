@@ -4,22 +4,28 @@ import html
 import json
 import os
 import sys
+import time
 import requests
 
 # --- تنظیمات اصلی ---
-# ۱. آدرس کامل Request URL مربوط به price-history?range=24h را اینجا بگذارید
+# ۱. آدرس واقعی price-history?range=24h را اینجا بگذارید
 PRICE_HISTORY_API_URL = "https://swap.dot0ne.online/api/dotone/v3/pool/0xa7b6dae73a339e33f2b583a2c71672f3dd279cac/price-history?range=24h"
 
-# ۲. اختیاری (پیشنهادی): آدرس transactions?pool=... را اینجا بگذارید تا قیمت با آخرین معامله هماهنگ باشد
+# ۲. اختیاری: آدرس واقعی transactions?pool=... را اینجا بگذارید
 TRANSACTIONS_API_URL = ""
 
-# اگر True باشد، وقتی قیمت تغییری نکرده باشد پست تکراری ارسال نمی‌شود
+# تعداد دفعات چک در هر اجرای گیت‌هاب (۵ بار با فاصله ۶۰ ثانیه = پوشش کامل ۵ دقیقه)
+# اگر روی کامپیوتر خودتان اجرا می‌کنید و می‌خواهید بی‌نهایت کار کند، این عدد را 0 بگذارید
+RUN_CYCLES = 5
+INTERVAL_SECONDS = 60
+
+# اگر True باشد، وقتی قیمت نسبت به ۱ دقیقه قبل هیچ تغییری نکرده باشد پیام تکراری نمی‌فرستد
 SKIP_IF_UNCHANGED = False
 
 SITE_URL = "https://swap.dot0ne.online/trade"
 STATE_FILE = "last_price.json"
 IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
-LRM = "\u200e"  # جلوگیری از به‌هم‌ریختگی ترتیب متن در تلگرام
+LRM = "\u200e"
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 CHANNEL_ID = os.environ.get("TELEGRAM_CHANNEL_ID", "").strip()
@@ -67,7 +73,6 @@ def format_price(value: Decimal) -> str:
 
 
 def parse_epoch(raw_time) -> float:
-    """تبدیل زمان (Unix یا ISO 8601) به ثانیه"""
     if raw_time is None or raw_time == "" or isinstance(raw_time, bool):
         return 0.0
     try:
@@ -102,7 +107,6 @@ def find_list_in_json(payload) -> list:
 
 
 def fetch_chart_points() -> list:
-    """دریافت نقاط نمودار ۲۴ ساعته و مرتب‌سازی زمانی"""
     if not PRICE_HISTORY_API_URL.strip():
         raise ValueError("متغیر PRICE_HISTORY_API_URL خالی است.")
 
@@ -150,7 +154,6 @@ def fetch_chart_points() -> list:
         sample = json.dumps(raw_items[0], ensure_ascii=False) if raw_items else "خالی"
         raise ValueError(f"کلید قیمت در نمودار تشخیص داده نشد. نمونه آیتم: {sample}")
 
-    # فقط اگر همه نقاط زمان معتبر داشته باشند بر اساس زمان مرتب می‌کنیم
     if all(p[0] > 1_000_000_000 for p in points):
         points.sort(key=lambda x: x[0])
     else:
@@ -160,7 +163,6 @@ def fetch_chart_points() -> list:
 
 
 def fetch_latest_swap_price():
-    """دریافت قیمت آخرین معامله واقعی استخر (اختیاری برای دقت لحظه‌ای)"""
     if not TRANSACTIONS_API_URL.strip() or "0xa7b6dae7..." in TRANSACTIONS_API_URL:
         return None
     try:
@@ -202,14 +204,13 @@ def fetch_latest_swap_price():
 
 
 def analyze_and_build_line(points: list, live_price: Decimal, prev_price) -> str:
-    """تحلیل روند و ساخت پیام تک‌خطی فقط با ایموجی رنگی"""
     first_24h_price = points[0][1]
     change_24h = Decimal("0.00")
     if first_24h_price > 0:
         raw_change = ((live_price - first_24h_price) / first_24h_price) * Decimal("100")
         change_24h = raw_change.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         if change_24h == Decimal("0.00"):
-            change_24h = Decimal("0.00")  # حذف منفی صفر (-0.00)
+            change_24h = Decimal("0.00")
 
     ref_price = prev_price if prev_price is not None else (points[-2][1] if len(points) >= 2 else first_24h_price)
 
@@ -252,39 +253,57 @@ def send_telegram_message(text: str) -> None:
         raise RuntimeError(f"خطای تلگرام (کد {response.status_code}): {response.text}")
 
 
+def run_once(prev_price):
+    points = fetch_chart_points()
+    latest_ts, live_price = points[-1]
+
+    swap_info = fetch_latest_swap_price()
+    if swap_info and swap_info[0] >= latest_ts:
+        latest_ts, live_price = swap_info
+
+    if SKIP_IF_UNCHANGED and prev_price is not None and live_price == prev_price:
+        print(f"قیمت تغییری نکرده است (${format_price(live_price)}). رد شد.")
+        return prev_price
+
+    message = analyze_and_build_line(points, live_price, prev_price)
+    print(f"ارسال: {message}")
+    send_telegram_message(message)
+    save_state(live_price, latest_ts)
+    return live_price
+
+
 def main() -> None:
     if not BOT_TOKEN or not CHANNEL_ID:
         print("خطا: متغیرهای TELEGRAM_BOT_TOKEN یا TELEGRAM_CHANNEL_ID تنظیم نشده‌اند.")
         sys.exit(1)
 
-    try:
-        points = fetch_chart_points()
-        latest_ts, live_price = points[-1]
+    state = load_state()
+    prev_price = None
+    if state.get("price"):
+        try:
+            prev_price = to_decimal(state["price"])
+        except InvalidOperation:
+            prev_price = None
 
-        # در صورت وجود معامله جدیدتر در استخر، قیمت زنده با آن به‌روز می‌شود
-        swap_info = fetch_latest_swap_price()
-        if swap_info and swap_info[0] >= latest_ts:
-            latest_ts, live_price = swap_info
+    cycle = 0
+    any_success = False
 
-        state = load_state()
-        prev_price = None
-        if state.get("price"):
-            try:
-                prev_price = to_decimal(state["price"])
-            except InvalidOperation:
-                prev_price = None
+    while RUN_CYCLES == 0 or cycle < RUN_CYCLES:
+        cycle += 1
+        started = time.monotonic()
 
-        if SKIP_IF_UNCHANGED and prev_price is not None and live_price == prev_price:
-            print(f"قیمت تغییری نکرده است (${format_price(live_price)}). ارسال رد شد.")
-            return
+        try:
+            prev_price = run_once(prev_price)
+            any_success = True
+        except Exception as exc:
+            print(f"[دور {cycle}] خطا: {exc}")
 
-        message = analyze_and_build_line(points, live_price, prev_price)
-        print(f"پیام تولیدشده: {message}")
-        send_telegram_message(message)
-        save_state(live_price, latest_ts)
-        print("پیام با موفقیت ارسال و آخرین قیمت ذخیره شد.")
-    except Exception as exc:
-        print(f"خطا در اجرای ربات: {exc}")
+        if RUN_CYCLES == 0 or cycle < RUN_CYCLES:
+            elapsed = time.monotonic() - started
+            sleep_for = max(1.0, INTERVAL_SECONDS - elapsed)
+            time.sleep(sleep_for)
+
+    if not any_success:
         sys.exit(1)
 
 

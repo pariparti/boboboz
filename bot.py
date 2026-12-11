@@ -8,7 +8,7 @@ import requests
 
 # --- تنظیمات اصلی ---
 # ۱. آدرس کامل Request URL مربوط به price-history?range=24h را اینجا بگذارید
-PRICE_HISTORY_API_URL = "https://swap.dot0ne.online/api/price-history?range=24h"
+PRICE_HISTORY_API_URL = "https://swap.dot0ne.online/api/dotone/v3/pool/0xa7b6dae73a339e33f2b583a2c71672f3dd279cac/price-history?range=24h"
 
 # ۲. اختیاری (پیشنهادی): آدرس transactions?pool=... را اینجا بگذارید تا قیمت با آخرین معامله هماهنگ باشد
 TRANSACTIONS_API_URL = ""

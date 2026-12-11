@@ -8,18 +8,18 @@ import time
 import requests
 
 # --- تنظیمات اصلی ---
-# ۱. آدرس واقعی price-history?range=24h را اینجا بگذارید
+# ۱. آدرس واقعی price-history?range=24h خودتان را اینجا جایگزین کنید
 PRICE_HISTORY_API_URL = "https://swap.dot0ne.online/api/dotone/v3/pool/0xa7b6dae73a339e33f2b583a2c71672f3dd279cac/price-history?range=24h"
 
 # ۲. اختیاری: آدرس واقعی transactions?pool=... را اینجا بگذارید
 TRANSACTIONS_API_URL = ""
 
 # تعداد دفعات چک در هر اجرای گیت‌هاب (۵ بار با فاصله ۶۰ ثانیه = پوشش کامل ۵ دقیقه)
-# اگر روی کامپیوتر خودتان اجرا می‌کنید و می‌خواهید بی‌نهایت کار کند، این عدد را 0 بگذارید
+# برای اجرای بی‌نهایت روی کامپیوتر شخصی، این عدد را 0 بگذارید
 RUN_CYCLES = 5
 INTERVAL_SECONDS = 60
 
-# اگر True باشد، وقتی قیمت نسبت به ۱ دقیقه قبل هیچ تغییری نکرده باشد پیام تکراری نمی‌فرستد
+# اگر True باشد، وقتی قیمت نسبت به ۱ دقیقه قبل تغییری نکرده باشد پیام تکراری ارسال نمی‌شود
 SKIP_IF_UNCHANGED = False
 
 SITE_URL = "https://swap.dot0ne.online/trade"
@@ -187,8 +187,11 @@ def fetch_latest_swap_price():
             s_sym = str(s_tok.get("symbol", "")).upper()
             b_sym = str(b_tok.get("symbol", "")).upper()
 
-            s_amt = Decimal(str(sold.get("amount", "0"))) / (Decimal(10) ** int(s_tok.get("decimals", 18)))
-            b_amt = Decimal(str(bought.get("amount", "0"))) / (Decimal(10) ** int(b_tok.get("decimals", 18)))
+            s_dec = int(s_tok.get("decimals") if s_tok.get("decimals") is not None else 18)
+            b_dec = int(b_tok.get("decimals") if b_tok.get("decimals") is not None else 18)
+
+            s_amt = Decimal(str(sold.get("amount", "0"))) / (Decimal(10) ** s_dec)
+            b_amt = Decimal(str(bought.get("amount", "0"))) / (Decimal(10) ** b_dec)
 
             rate = None
             if "USDT" in s_sym and "DOTO" in b_sym and b_amt > 0:
@@ -236,7 +239,8 @@ def analyze_and_build_line(points: list, live_price: Decimal, prev_price) -> str
         f"{LRM}{icon} <b>DOTO</b> "
         f"<code>{html.escape(price_str)}</code> | "
         f"24h: <code>{html.escape(pct_str)}</code> | "
-        f"🕒 {now_str}"
+        f"🕒 {now_str}\n"
+        f"🔗 <a href=\"{html.escape(SITE_URL, quote=True)}\">مشاهده در صرافی</a>"
     )
 
 

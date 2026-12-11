@@ -1,164 +1,242 @@
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import html
 import json
 import os
 import sys
-import time
 import requests
 
 # --- تنظیمات اصلی ---
-# آدرس واقعی transactions?pool=... خودتان را اینجا بگذارید
-TRANSACTIONS_API_URL = "https://swap.dot0ne.online/api/dotone/transactions?pool=0xa7b6dae73a339e33f2b583a2c71672f3dd279cac&limit=20"
+# ۱. آدرس کامل Request URL مربوط به price-history?range=24h را اینجا بگذارید
+PRICE_HISTORY_API_URL = "https://swap.dot0ne.online/api/price-history?range=24h"
 
-# برای GitHub Actions روی False بماند؛ برای اجرای لحظه‌ای روی کامپیوتر/سرور True بگذارید
-LIVE_LOOP = True
-POLL_INTERVAL_SECONDS = 15
+# ۲. اختیاری (پیشنهادی): آدرس transactions?pool=... را اینجا بگذارید تا قیمت با آخرین معامله هماهنگ باشد
+TRANSACTIONS_API_URL = ""
+
+# اگر True باشد، وقتی قیمت تغییری نکرده باشد پست تکراری ارسال نمی‌شود
+SKIP_IF_UNCHANGED = False
 
 SITE_URL = "https://swap.dot0ne.online/trade"
-STATE_FILE = "last_tx.txt"
+STATE_FILE = "last_price.json"
 IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
+LRM = "\u200e"  # جلوگیری از به‌هم‌ریختگی ترتیب متن در تلگرام
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 CHANNEL_ID = os.environ.get("TELEGRAM_CHANNEL_ID", "").strip()
 
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/125.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json",
+    "Referer": SITE_URL,
+}
 
-def load_last_tx_id() -> str:
+COMMON_LIST_KEYS = ("data", "history", "prices", "points", "candles", "items", "series", "result")
+COMMON_TIME_KEYS = ("timestamp", "time", "t", "createdAt", "created_at", "date")
+COMMON_PRICE_KEYS = ("price", "close", "value", "rate", "priceUsd", "price_usd", "y", "c", "p")
+
+
+def load_state() -> dict:
     if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return f.read().strip()
-    return ""
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+    return {}
 
 
-def save_last_tx_id(tx_id: str) -> None:
+def save_state(price: Decimal, ts: float) -> None:
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        f.write(str(tx_id).strip())
+        json.dump({"price": format(price, "f"), "timestamp": ts}, f)
 
 
-def from_raw_amount(raw_amount, decimals: int = 18) -> Decimal:
-    """تبدیل مقدار خام بلاکچینی به عدد واقعی با استفاده از decimals"""
-    dec_raw = Decimal(str(raw_amount).strip())
-    divisor = Decimal(10) ** int(decimals)
-    return dec_raw / divisor
-
-
-def format_amount(value: Decimal, max_decimals: int = 4) -> str:
-    formatted = f"{value:,.{max_decimals}f}".rstrip("0").rstrip(".")
-    return formatted if formatted not in ("", "-0") else "0"
+def to_decimal(value) -> Decimal:
+    cleaned = str(value).replace("$", "").replace(",", "").strip()
+    return Decimal(cleaned)
 
 
 def format_price(value: Decimal) -> str:
-    formatted = f"{value:.7f}".rstrip("0").rstrip(".")
+    formatted = f"{value:.6f}".rstrip("0").rstrip(".")
     return formatted if formatted not in ("", "-0") else "0"
 
 
-def clean_symbol(symbol: str) -> str:
-    sym = str(symbol or "").upper().strip()
-    return "USDT" if sym == "WUSDT" else sym
-
-
-def parse_site_time(raw_time) -> str:
-    """تبدیل زمان UTC سایت (ISO 8601) به ساعت دقیق ایران"""
-    if not raw_time:
-        return datetime.now(IRAN_TZ).strftime("%H:%M:%S")
+def parse_epoch(raw_time) -> float:
+    """تبدیل زمان (Unix یا ISO 8601) به ثانیه"""
+    if raw_time is None or raw_time == "" or isinstance(raw_time, bool):
+        return 0.0
     try:
+        if isinstance(raw_time, (int, float)) or str(raw_time).replace(".", "", 1).isdigit():
+            ts = float(raw_time)
+            return ts / 1000.0 if ts > 1e12 else ts
         iso_str = str(raw_time).strip().replace("Z", "+00:00")
         dt = datetime.fromisoformat(iso_str)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(IRAN_TZ).strftime("%H:%M:%S")
+        return dt.timestamp()
     except Exception:
-        return str(raw_time)
+        return 0.0
 
 
-def find_tx_list(payload) -> list:
+def find_list_in_json(payload) -> list:
     if isinstance(payload, list):
         return payload
     if isinstance(payload, dict):
-        for key in ("transactions", "data", "swaps", "items", "rows", "results", "list"):
+        for key in COMMON_LIST_KEYS:
             val = payload.get(key)
-            if isinstance(val, list):
+            if isinstance(val, list) and val:
                 return val
             if isinstance(val, dict):
-                for sub in ("transactions", "data", "swaps", "items", "rows"):
-                    if isinstance(val.get(sub), list):
+                for sub in COMMON_LIST_KEYS:
+                    if isinstance(val.get(sub), list) and val[sub]:
                         return val[sub]
         for val in payload.values():
-            if isinstance(val, list):
+            if isinstance(val, list) and val:
                 return val
-    raise ValueError("لیست تراکنش‌ها در پاسخ API پیدا نشد.")
+    raise ValueError("لیست نقاط نمودار در پاسخ API پیدا نشد.")
 
 
-def get_tx_id(tx: dict) -> str:
-    tx_hash = tx.get("hash") or tx.get("txHash") or tx.get("id")
-    if tx_hash:
-        return str(tx_hash)
-    return str(hash(json.dumps(tx, sort_keys=True, ensure_ascii=False)))
+def fetch_chart_points() -> list:
+    """دریافت نقاط نمودار ۲۴ ساعته و مرتب‌سازی زمانی"""
+    if not PRICE_HISTORY_API_URL.strip():
+        raise ValueError("متغیر PRICE_HISTORY_API_URL خالی است.")
 
-
-def is_swap_tx(tx: dict) -> bool:
-    return str(tx.get("type", "")).lower() == "swap" and isinstance(tx.get("legs"), list)
-
-
-def build_message(tx: dict) -> str:
-    legs = tx.get("legs", [])
-    sold_leg = next((leg for leg in legs if str(leg.get("side", "")).lower() == "sold"), None)
-    bought_leg = next((leg for leg in legs if str(leg.get("side", "")).lower() == "bought"), None)
-
-    if not sold_leg or not bought_leg:
-        raise ValueError(f"ساختار legs ناقص است: {json.dumps(tx, ensure_ascii=False)}")
-
-    sold_token_info = sold_leg.get("token") or {}
-    bought_token_info = bought_leg.get("token") or {}
-
-    sold_symbol = clean_symbol(sold_token_info.get("symbol", ""))
-    bought_symbol = clean_symbol(bought_token_info.get("symbol", ""))
-
-    sold_decimals = int(sold_token_info.get("decimals", 18))
-    bought_decimals = int(bought_token_info.get("decimals", 18))
+    response = requests.get(PRICE_HISTORY_API_URL, headers=HEADERS, timeout=15)
+    response.raise_for_status()
 
     try:
-        sold_amount = from_raw_amount(sold_leg.get("amount", "0"), sold_decimals)
-        bought_amount = from_raw_amount(bought_leg.get("amount", "0"), bought_decimals)
-    except (InvalidOperation, ValueError) as exc:
-        raise ValueError(f"خطا در تبدیل مقدار عددی تراکنش: {exc}") from exc
+        data = response.json()
+    except ValueError as exc:
+        raise RuntimeError(f"پاسخ API نمودار فرمت JSON معتبر ندارد: {response.text[:200]}") from exc
 
-    # محاسبه نرخ دقیق 1 DOTO بر حسب USDT
-    rate = None
-    if "USDT" in sold_symbol and "DOTO" in bought_symbol and bought_amount > 0:
-        rate = sold_amount / bought_amount
-    elif "DOTO" in sold_symbol and "USDT" in bought_symbol and sold_amount > 0:
-        rate = bought_amount / sold_amount
+    raw_items = find_list_in_json(data)
+    points = []
 
-    # تشخیص نوع معامله
-    if "DOTO" in bought_symbol:
-        header = "🟢 <b>خرید DOTO</b>"
-    elif "DOTO" in sold_symbol:
-        header = "🔴 <b>فروش DOTO</b>"
+    for idx, item in enumerate(raw_items):
+        ts = 0.0
+        raw_price = None
+
+        if isinstance(item, dict):
+            for tk in COMMON_TIME_KEYS:
+                if item.get(tk) is not None:
+                    parsed_ts = parse_epoch(item[tk])
+                    if parsed_ts > 0:
+                        ts = parsed_ts
+                    break
+            for pk in COMMON_PRICE_KEYS:
+                if item.get(pk) is not None:
+                    raw_price = item[pk]
+                    break
+        elif isinstance(item, list) and len(item) >= 2:
+            parsed_ts = parse_epoch(item[0])
+            if parsed_ts > 0:
+                ts = parsed_ts
+            raw_price = item[1]
+
+        if raw_price is not None:
+            try:
+                price_dec = to_decimal(raw_price)
+                if price_dec > 0:
+                    points.append((ts, idx, price_dec))
+            except InvalidOperation:
+                continue
+
+    if not points:
+        sample = json.dumps(raw_items[0], ensure_ascii=False) if raw_items else "خالی"
+        raise ValueError(f"کلید قیمت در نمودار تشخیص داده نشد. نمونه آیتم: {sample}")
+
+    # فقط اگر همه نقاط زمان معتبر داشته باشند بر اساس زمان مرتب می‌کنیم
+    if all(p[0] > 1_000_000_000 for p in points):
+        points.sort(key=lambda x: x[0])
     else:
-        header = "🔄 <b>مبادله جدید در استخر DOTO/USDT</b>"
+        points.sort(key=lambda x: x[1])
 
-    tx_time_str = parse_site_time(tx.get("timestamp"))
-    tx_hash = str(tx.get("hash", ""))
-    short_hash = f"{tx_hash[:6]}...{tx_hash[-4:]}" if len(tx_hash) > 12 else tx_hash
+    return [(p[0], p[2]) for p in points]
 
-    lines = [
-        header,
-        "",
-        f"📤 فروش: <code>{html.escape(format_amount(sold_amount))} {html.escape(sold_symbol)}</code>",
-        f"📥 خرید: <code>{html.escape(format_amount(bought_amount))} {html.escape(bought_symbol)}</code>",
-    ]
 
-    if rate is not None:
-        lines.append(f"💵 نرخ: <code>1 DOTO = {html.escape(format_price(rate))} USDT</code>")
+def fetch_latest_swap_price():
+    """دریافت قیمت آخرین معامله واقعی استخر (اختیاری برای دقت لحظه‌ای)"""
+    if not TRANSACTIONS_API_URL.strip() or "0xa7b6dae7..." in TRANSACTIONS_API_URL:
+        return None
+    try:
+        response = requests.get(TRANSACTIONS_API_URL, headers=HEADERS, timeout=10)
+        response.raise_for_status()
+        data = response.json()
+        txs = find_list_in_json(data)
 
-    lines.append(f"🕒 زمان معامله: {html.escape(tx_time_str)} (ایران)")
+        for tx in txs:
+            if not isinstance(tx, dict):
+                continue
+            if str(tx.get("type", "")).lower() != "swap" or not isinstance(tx.get("legs"), list):
+                continue
 
-    if short_hash:
-        lines.append(f"🧾 تراکنش: <code>{html.escape(short_hash)}</code>")
+            sold = next((l for l in tx["legs"] if str(l.get("side", "")).lower() == "sold"), None)
+            bought = next((l for l in tx["legs"] if str(l.get("side", "")).lower() == "bought"), None)
+            if not sold or not bought:
+                continue
 
-    lines.append(f"\n🔗 <a href=\"{SITE_URL}\">مشاهده در صرافی</a>")
-    return "\n".join(lines)
+            s_tok = sold.get("token") or {}
+            b_tok = bought.get("token") or {}
+            s_sym = str(s_tok.get("symbol", "")).upper()
+            b_sym = str(b_tok.get("symbol", "")).upper()
+
+            s_amt = Decimal(str(sold.get("amount", "0"))) / (Decimal(10) ** int(s_tok.get("decimals", 18)))
+            b_amt = Decimal(str(bought.get("amount", "0"))) / (Decimal(10) ** int(b_tok.get("decimals", 18)))
+
+            rate = None
+            if "USDT" in s_sym and "DOTO" in b_sym and b_amt > 0:
+                rate = s_amt / b_amt
+            elif "DOTO" in s_sym and "USDT" in b_sym and s_amt > 0:
+                rate = b_amt / s_amt
+
+            if rate is not None and rate > 0:
+                return parse_epoch(tx.get("timestamp")), rate
+    except Exception as exc:
+        print(f"هشدار (عدم دریافت آخرین معامله، استفاده از نمودار): {exc}")
+    return None
+
+
+def analyze_and_build_line(points: list, live_price: Decimal, prev_price) -> str:
+    """تحلیل روند و ساخت پیام تک‌خطی فقط با ایموجی رنگی"""
+    first_24h_price = points[0][1]
+    change_24h = Decimal("0.00")
+    if first_24h_price > 0:
+        raw_change = ((live_price - first_24h_price) / first_24h_price) * Decimal("100")
+        change_24h = raw_change.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if change_24h == Decimal("0.00"):
+            change_24h = Decimal("0.00")  # حذف منفی صفر (-0.00)
+
+    ref_price = prev_price if prev_price is not None else (points[-2][1] if len(points) >= 2 else first_24h_price)
+
+    if live_price > ref_price:
+        icon = "🟢"
+    elif live_price < ref_price:
+        icon = "🔴"
+    else:
+        short_ref = points[-5][1] if len(points) >= 5 else first_24h_price
+        if live_price > short_ref:
+            icon = "🟢"
+        elif live_price < short_ref:
+            icon = "🔴"
+        else:
+            icon = "⚪️"
+
+    sign = "+" if change_24h > 0 else ""
+    pct_str = f"{sign}{change_24h:.2f}%"
+    price_str = f"${format_price(live_price)}"
+    now_str = datetime.now(IRAN_TZ).strftime("%H:%M")
+
+    return (
+        f"{LRM}{icon} <b>DOTO</b> "
+        f"<code>{html.escape(price_str)}</code> | "
+        f"24h: <code>{html.escape(pct_str)}</code> | "
+        f"🕒 {now_str}"
+    )
 
 
 def send_telegram_message(text: str) -> None:
@@ -174,75 +252,40 @@ def send_telegram_message(text: str) -> None:
         raise RuntimeError(f"خطای تلگرام (کد {response.status_code}): {response.text}")
 
 
-def check_and_send_new_trades() -> None:
-    if "0xa7b6dae7..." in TRANSACTIONS_API_URL:
-        raise ValueError("لطفاً آدرس کامل TRANSACTIONS_API_URL را جایگزین کنید.")
-
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/125.0.0.0 Safari/537.36"
-        ),
-        "Accept": "application/json",
-        "Referer": SITE_URL,
-    }
-
-    response = requests.get(TRANSACTIONS_API_URL, headers=headers, timeout=15)
-    response.raise_for_status()
-    data = response.json()
-
-    all_txs = [tx for tx in find_tx_list(data) if isinstance(tx, dict) and is_swap_tx(tx)]
-    if not all_txs:
-        print("هیچ مبادله‌ای در پاسخ API یافت نشد.")
-        return
-
-    last_tx_id = load_last_tx_id()
-
-    # در اولین اجرا فقط آخرین معامله ارسال می‌شود تا کانال شلوغ نشود
-    if not last_tx_id:
-        new_txs = [all_txs[0]]
-    else:
-        new_txs = []
-        for tx in all_txs:
-            if get_tx_id(tx) == last_tx_id:
-                break
-            new_txs.append(tx)
-
-    if not new_txs:
-        print("معامله جدیدی ثبت نشده است.")
-        return
-
-    # ارسال از قدیمی‌تر به جدیدتر (حداکثر ۱۵ معامله در هر اجرا)
-    new_txs = list(reversed(new_txs[:15]))
-
-    for tx in new_txs:
-        msg = build_message(tx)
-        send_telegram_message(msg)
-        save_last_tx_id(get_tx_id(tx))
-        print(f"معامله ارسال شد: {get_tx_id(tx)}")
-        time.sleep(1)
-
-
 def main() -> None:
     if not BOT_TOKEN or not CHANNEL_ID:
         print("خطا: متغیرهای TELEGRAM_BOT_TOKEN یا TELEGRAM_CHANNEL_ID تنظیم نشده‌اند.")
         sys.exit(1)
 
-    if LIVE_LOOP:
-        print(f"حالت لحظه‌ای فعال است (بررسی هر {POLL_INTERVAL_SECONDS} ثانیه)...")
-        while True:
+    try:
+        points = fetch_chart_points()
+        latest_ts, live_price = points[-1]
+
+        # در صورت وجود معامله جدیدتر در استخر، قیمت زنده با آن به‌روز می‌شود
+        swap_info = fetch_latest_swap_price()
+        if swap_info and swap_info[0] >= latest_ts:
+            latest_ts, live_price = swap_info
+
+        state = load_state()
+        prev_price = None
+        if state.get("price"):
             try:
-                check_and_send_new_trades()
-            except Exception as exc:
-                print(f"خطا: {exc}")
-            time.sleep(POLL_INTERVAL_SECONDS)
-    else:
-        try:
-            check_and_send_new_trades()
-        except Exception as exc:
-            print(f"خطا در اجرای ربات: {exc}")
-            sys.exit(1)
+                prev_price = to_decimal(state["price"])
+            except InvalidOperation:
+                prev_price = None
+
+        if SKIP_IF_UNCHANGED and prev_price is not None and live_price == prev_price:
+            print(f"قیمت تغییری نکرده است (${format_price(live_price)}). ارسال رد شد.")
+            return
+
+        message = analyze_and_build_line(points, live_price, prev_price)
+        print(f"پیام تولیدشده: {message}")
+        send_telegram_message(message)
+        save_state(live_price, latest_ts)
+        print("پیام با موفقیت ارسال و آخرین قیمت ذخیره شد.")
+    except Exception as exc:
+        print(f"خطا در اجرای ربات: {exc}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -1,10 +1,15 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import html
+import io
 import json
 import os
 import sys
 import time
+
+import matplotlib
+matplotlib.use("Agg")  # جلوگیری از خطای نبود رابط گرافیکی در سرور گیت‌هاب
+import matplotlib.pyplot as plt
 import requests
 
 # --- تنظیمات اصلی ---
@@ -14,17 +19,17 @@ PRICE_HISTORY_API_URL = "https://swap.dot0ne.online/api/dotone/v3/pool/0xa7b6dae
 # ۲. اختیاری: آدرس واقعی transactions?pool=... را اینجا بگذارید
 TRANSACTIONS_API_URL = ""
 
-# تعداد دفعات چک در هر اجرای گیت‌هاب (۵ بار با فاصله ۶۰ ثانیه = پوشش کامل ۵ دقیقه)
-# برای اجرای بی‌نهایت روی کامپیوتر شخصی، این عدد را 0 بگذارید
+# تعداد دفعات اجرا در هر نوبت ۵ دقیقه‌ای گیت‌هاب
+# اگر می‌خواهید هر ۵ دقیقه فقط ۱ پست عکس‌دار بگذارد (کانال شلوغ نشود) این عدد را 1 بگذارید
+# اگر می‌خواهید هر ۱ دقیقه بگذارد، همان 5 بماند
 RUN_CYCLES = 5
 INTERVAL_SECONDS = 60
 
-# اگر True باشد، وقتی قیمت نسبت به ۱ دقیقه قبل تغییری نکرده باشد پیام تکراری ارسال نمی‌شود
+# اگر True باشد، وقتی قیمت تغییری نکرده باشد پست تکراری ارسال نمی‌شود
 SKIP_IF_UNCHANGED = False
 
 SITE_URL = "https://swap.dot0ne.online/trade"
 STATE_FILE = "last_price.json"
-IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 LRM = "\u200e"
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -67,8 +72,8 @@ def to_decimal(value) -> Decimal:
     return Decimal(cleaned)
 
 
-def format_price(value: Decimal) -> str:
-    formatted = f"{value:.6f}".rstrip("0").rstrip(".")
+def format_price(value: Decimal, decimals: int = 8) -> str:
+    formatted = f"{value:.{decimals}f}".rstrip("0").rstrip(".")
     return formatted if formatted not in ("", "-0") else "0"
 
 
@@ -206,7 +211,112 @@ def fetch_latest_swap_price():
     return None
 
 
-def analyze_and_build_line(points: list, live_price: Decimal, prev_price) -> str:
+def generate_chart_image(points: list) -> io.BytesIO:
+    """رسم تصویر نمودار تیره با خط طلایی مشابه نمونه"""
+    bg_color = "#0C0B08"
+    line_color = "#E6B84C"
+    grid_color = "#262218"
+    text_color = "#A39578"
+
+    ys = [float(p[1]) for p in points]
+    raw_ts = [p[0] for p in points]
+    use_time_axis = len(points) >= 2 and all(t > 1_000_000_000 for t in raw_ts) and raw_ts[-1] > raw_ts[0]
+
+    if len(ys) == 1:
+        xs = [0.0, 1.0]
+        ys = [ys[0], ys[0]]
+        use_time_axis = False
+    elif use_time_axis:
+        xs = raw_ts
+    else:
+        xs = [float(i) for i in range(len(ys))]
+
+    y_min = min(ys)
+    y_max = max(ys)
+    if y_max == y_min:
+        pad = max(y_min * 0.002, 1e-7)
+    else:
+        pad = (y_max - y_min) * 0.12
+
+    y_low = max(0.0, y_min - pad)
+    y_high = y_max + pad
+
+    fig, ax = plt.subplots(figsize=(8.0, 4.2), dpi=150)
+    try:
+        fig.patch.set_facecolor(bg_color)
+        ax.set_facecolor(bg_color)
+
+        # خط اصلی و سایه زیر نمودار
+        ax.plot(xs, ys, color=line_color, linewidth=2.0, zorder=3)
+        ax.fill_between(xs, ys, y_low, color=line_color, alpha=0.14, zorder=2)
+
+        # نقطه نورانی انتهای نمودار (قیمت لحظه‌ای)
+        ax.scatter([xs[-1]], [ys[-1]], color=line_color, alpha=0.32, s=130, zorder=4)
+        ax.scatter([xs[-1]], [ys[-1]], color="#FFF0B3", s=38, zorder=5)
+
+        # عنوان بالای نمودار
+        ax.text(
+            0.0,
+            1.04,
+            "DOTO PRICE USD",
+            transform=ax.transAxes,
+            color="#C4B494",
+            fontsize=11,
+            fontweight="bold",
+            ha="left",
+            va="bottom",
+        )
+
+        # خطوط راهنمای افقی و ۵ برچسب قیمت روی محور عمودی
+        y_ticks = [y_low + i * (y_high - y_low) / 4.0 for i in range(5)]
+        ax.set_ylim(y_low, y_high)
+        ax.set_yticks(y_ticks)
+        ax.set_yticklabels([f"{val:.8f}" for val in y_ticks], color=text_color, fontsize=8.5)
+        ax.yaxis.grid(True, color=grid_color, linestyle="-", linewidth=0.8, zorder=1)
+        ax.xaxis.grid(False)
+
+        # محور افقی (۴ زمان UTC مشابه نمونه)
+        x_span = xs[-1] - xs[0]
+        ax.set_xlim(xs[0] - x_span * 0.01, xs[-1] + x_span * 0.02)
+
+        if use_time_axis:
+            x_ticks = [xs[0] + i * x_span / 3.0 for i in range(4)]
+            x_labels = [
+                datetime.fromtimestamp(t, tz=timezone.utc).strftime("%m/%d %H:%M")
+                for t in x_ticks
+            ]
+            ax.set_xticks(x_ticks)
+            ax.set_xticklabels(x_labels, color=text_color, fontsize=8.5)
+            ax.text(
+                0.99,
+                -0.15,
+                "UTC",
+                transform=ax.transAxes,
+                color=text_color,
+                fontsize=8,
+                ha="right",
+                va="top",
+            )
+        else:
+            ax.set_xticks([])
+
+        # حذف کادرهای اضافی دور نمودار
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+
+        ax.tick_params(axis="both", length=0, pad=8)
+        fig.subplots_adjust(left=0.17, right=0.96, top=0.88, bottom=0.16)
+
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor=bg_color)
+        buf.seek(0)
+        return buf
+    finally:
+        plt.close(fig)
+
+
+def build_caption(points: list, live_price: Decimal) -> str:
+    """ساخت کپشن حرفه‌ای مطابق نمونه (بدون Market Cap، Low و High)"""
     first_24h_price = points[0][1]
     change_24h = Decimal("0.00")
     if first_24h_price > 0:
@@ -215,44 +325,50 @@ def analyze_and_build_line(points: list, live_price: Decimal, prev_price) -> str
         if change_24h == Decimal("0.00"):
             change_24h = Decimal("0.00")
 
-    ref_price = prev_price if prev_price is not None else (points[-2][1] if len(points) >= 2 else first_24h_price)
-
-    if live_price > ref_price:
-        icon = "🟢"
-    elif live_price < ref_price:
-        icon = "🔴"
+    if change_24h > 0:
+        trend_icon = "📈"
+        dot_icon = "🟢"
+        sign = "+"
+    elif change_24h < 0:
+        trend_icon = "📉"
+        dot_icon = "🔴"
+        sign = ""
     else:
-        short_ref = points[-5][1] if len(points) >= 5 else first_24h_price
-        if live_price > short_ref:
-            icon = "🟢"
-        elif live_price < short_ref:
-            icon = "🔴"
-        else:
-            icon = "⚪️"
+        trend_icon = "➖"
+        dot_icon = "⚪️"
+        sign = ""
 
-    sign = "+" if change_24h > 0 else ""
+    price_str = f"${format_price(live_price, decimals=8)}"
     pct_str = f"{sign}{change_24h:.2f}%"
-    price_str = f"${format_price(live_price)}"
-    now_str = datetime.now(IRAN_TZ).strftime("%H:%M")
+    safe_url = html.escape(SITE_URL, quote=True)
 
     return (
-        f"{LRM}{icon} <b>DOTO</b> "
-        f"<code>{html.escape(price_str)}</code> | "
-        f"24h: <code>{html.escape(pct_str)}</code> | "
-        f"🕒 {now_str}\n"
-        f"🔗 <a href=\"{html.escape(SITE_URL, quote=True)}\">مشاهده در صرافی</a>"
+        f"{LRM}💠 <b>DOTO</b>\n\n"
+        f"{LRM}💲 <b>Price:</b> <code>{html.escape(price_str)}</code>\n"
+        f"{LRM}🌐 <b>DEX:</b> <a href=\"{safe_url}\">DotOne Swap</a>\n"
+        f"{LRM}{trend_icon} <b>24h Change:</b> <code>{html.escape(pct_str)}</code> {dot_icon}"
     )
 
 
-def send_telegram_message(text: str) -> None:
-    api_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": CHANNEL_ID,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
+def send_telegram_photo(image_buf: io.BytesIO, caption: str) -> None:
+    """ارسال عکس نمودار + کپشن + دکمه شیشه‌ای Swap"""
+    api_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+    reply_markup = {
+        "inline_keyboard": [
+            [{"text": "⚡ Swap", "url": SITE_URL}]
+        ]
     }
-    response = requests.post(api_url, json=payload, timeout=15)
+    data = {
+        "chat_id": CHANNEL_ID,
+        "caption": caption,
+        "parse_mode": "HTML",
+        "reply_markup": json.dumps(reply_markup),
+    }
+    files = {
+        "photo": ("doto_chart.png", image_buf, "image/png"),
+    }
+
+    response = requests.post(api_url, data=data, files=files, timeout=25)
     if response.status_code != 200:
         raise RuntimeError(f"خطای تلگرام (کد {response.status_code}): {response.text}")
 
@@ -264,15 +380,17 @@ def run_once(prev_price):
     swap_info = fetch_latest_swap_price()
     if swap_info and swap_info[0] >= latest_ts:
         latest_ts, live_price = swap_info
+        points = points + [(latest_ts, live_price)]
 
     if SKIP_IF_UNCHANGED and prev_price is not None and live_price == prev_price:
         print(f"قیمت تغییری نکرده است (${format_price(live_price)}). رد شد.")
         return prev_price
 
-    message = analyze_and_build_line(points, live_price, prev_price)
-    print(f"ارسال: {message}")
-    send_telegram_message(message)
+    caption = build_caption(points, live_price)
+    chart_buf = generate_chart_image(points)
+    send_telegram_photo(chart_buf, caption)
     save_state(live_price, latest_ts)
+    print(f"پست عکس‌دار با موفقیت ارسال شد: ${format_price(live_price)}")
     return live_price
 
 

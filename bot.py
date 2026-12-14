@@ -15,7 +15,7 @@ PRICE_HISTORY_API_URL = "https://swap.dot0ne.online/api/dotone/v3/pool/0xa7b6dae
 TRANSACTIONS_API_URL = ""
 
 # 1 یعنی در هر نوبت ۵ دقیقه‌ای cron-job.org فقط یک پیام بفرستد
-RUN_CYCLES = 1
+RUN_CYCLES = 5
 INTERVAL_SECONDS = 60
 
 # اگر True باشد، وقتی قیمت تغییری نکرده باشد پست تکراری ارسال نمی‌شود

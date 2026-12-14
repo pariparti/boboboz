@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import html
 import json
@@ -23,6 +23,7 @@ SKIP_IF_UNCHANGED = False
 
 SITE_URL = "https://swap.dot0ne.online/trade"
 STATE_FILE = "last_price.json"
+IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 LRM = "\u200e"
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -65,7 +66,7 @@ def to_decimal(value) -> Decimal:
     return Decimal(cleaned)
 
 
-def format_price(value: Decimal, decimals: int = 8) -> str:
+def format_price(value: Decimal, decimals: int = 6) -> str:
     formatted = f"{value:.{decimals}f}".rstrip("0").rstrip(".")
     return formatted if formatted not in ("", "-0") else "0"
 
@@ -204,7 +205,7 @@ def fetch_latest_swap_price():
     return None
 
 
-def build_message(points: list, live_price: Decimal) -> str:
+def analyze_and_build_line(points: list, live_price: Decimal, prev_price) -> str:
     first_24h_price = points[0][1]
     change_24h = Decimal("0.00")
     if first_24h_price > 0:
@@ -213,28 +214,31 @@ def build_message(points: list, live_price: Decimal) -> str:
         if change_24h == Decimal("0.00"):
             change_24h = Decimal("0.00")
 
-    if change_24h > 0:
-        trend_icon = "📈"
-        dot_icon = "🟢"
-        sign = "+"
-    elif change_24h < 0:
-        trend_icon = "📉"
-        dot_icon = "🔴"
-        sign = ""
-    else:
-        trend_icon = "➖"
-        dot_icon = "⚪️"
-        sign = ""
+    ref_price = prev_price if prev_price is not None else (points[-2][1] if len(points) >= 2 else first_24h_price)
 
-    price_str = f"${format_price(live_price, decimals=8)}"
+    if live_price > ref_price:
+        icon = "🟢"
+    elif live_price < ref_price:
+        icon = "🔴"
+    else:
+        short_ref = points[-5][1] if len(points) >= 5 else first_24h_price
+        if live_price > short_ref:
+            icon = "🟢"
+        elif live_price < short_ref:
+            icon = "🔴"
+        else:
+            icon = "⚪️"
+
+    sign = "+" if change_24h > 0 else ""
     pct_str = f"{sign}{change_24h:.2f}%"
-    safe_url = html.escape(SITE_URL, quote=True)
+    price_str = f"${format_price(live_price, decimals=6)}"
+    now_str = datetime.now(IRAN_TZ).strftime("%H:%M")
 
     return (
-        f"{LRM}💠 <b>DOTO</b>\n\n"
-        f"{LRM}💲 <b>Price:</b> <code>{html.escape(price_str)}</code>\n"
-        f"{LRM}🌐 <b>DEX:</b> <a href=\"{safe_url}\">DotOne Swap</a>\n"
-        f"{LRM}{trend_icon} <b>24h Change:</b> <code>{html.escape(pct_str)}</code> {dot_icon}"
+        f"{LRM}{icon} <b>DOTO</b> "
+        f"<code>{html.escape(price_str)}</code> | "
+        f"24h: <code>{html.escape(pct_str)}</code> | "
+        f"🕒 {now_str}"
     )
 
 
@@ -268,10 +272,10 @@ def run_once(prev_price):
         print(f"قیمت تغییری نکرده است (${format_price(live_price)}). رد شد.")
         return prev_price
 
-    message = build_message(points, live_price)
+    message = analyze_and_build_line(points, live_price, prev_price)
     send_telegram_message(message)
     save_state(live_price, latest_ts)
-    print(f"پیام متنی با موفقیت ارسال شد: ${format_price(live_price)}")
+    print(f"پیام تک‌خطی با موفقیت ارسال شد: ${format_price(live_price)}")
     return live_price
 
 

@@ -251,7 +251,7 @@ def send_telegram_message(text: str) -> None:
         "disable_web_page_preview": True,
         "reply_markup": {
             "inline_keyboard": [
-                [{"text": "⚡ Swap", "url": SITE_URL}]
+                [{"text": "⚡ Swap", "url": "https://dottone.org"}]
             ]
         },
     }

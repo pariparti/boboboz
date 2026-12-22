@@ -15,16 +15,18 @@ PRICE_HISTORY_API_URL = "https://swap.dot0ne.online/api/dotone/v3/pool/0xa7b6dae
 TRANSACTIONS_API_URL = ""
 
 # 1 یعنی در هر نوبت ۵ دقیقه‌ای cron-job.org فقط یک پیام بفرستد
-RUN_CYCLES = 5
+RUN_CYCLES = 1
 INTERVAL_SECONDS = 60
 
 # اگر True باشد، وقتی قیمت تغییری نکرده باشد پست تکراری ارسال نمی‌شود
 SKIP_IF_UNCHANGED = False
 
 SITE_URL = "https://swap.dot0ne.online/trade"
+SWAP_BUTTON_URL = "https://dottone.org"
 STATE_FILE = "last_price.json"
 IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
-LRM = "\u200e"
+LRM = "\u200e"  # کاراکتر چپ‌به‌راست برای اعداد و متن انگلیسی
+RLM = "\u200f"  # کاراکتر راست‌به‌چپ برای جلوگیری از برعکس شدن متن فارسی
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 CHANNEL_ID = os.environ.get("TELEGRAM_CHANNEL_ID", "").strip()
@@ -56,9 +58,12 @@ def load_state() -> dict:
     return {}
 
 
-def save_state(price: Decimal, ts: float) -> None:
+def save_state(price: Decimal, ts: float, usdt_irr=None) -> None:
+    payload = {"price": format(price, "f"), "timestamp": ts}
+    if usdt_irr is not None and usdt_irr > 0:
+        payload["usdt_irr"] = format(usdt_irr, "f")
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump({"price": format(price, "f"), "timestamp": ts}, f)
+        json.dump(payload, f)
 
 
 def to_decimal(value) -> Decimal:
@@ -205,7 +210,86 @@ def fetch_latest_swap_price():
     return None
 
 
-def analyze_and_build_line(points: list, live_price: Decimal, prev_price) -> str:
+def fetch_usdt_irr_rate(fallback_rate=None):
+    """دریافت نرخ لحظه‌ای تتر به ریال از چند منبع پشتیبان"""
+    api_headers = {"User-Agent": HEADERS["User-Agent"], "Accept": "application/json"}
+
+    # ۱. نوبیتکس (آمار بازار - واحد: ریال)
+    try:
+        r = requests.get(
+            "https://api.nobitex.ir/market/stats?srcCurrency=usdt&dstCurrency=rls",
+            headers=api_headers,
+            timeout=8,
+        )
+        if r.status_code == 200:
+            latest = r.json().get("stats", {}).get("usdt-rls", {}).get("latest")
+            if latest:
+                rate = to_decimal(latest)
+                if rate >= Decimal("100000"):
+                    return rate
+    except Exception:
+        pass
+
+    # ۲. نوبیتکس (اردربوک v3 - واحد: ریال)
+    try:
+        r = requests.get(
+            "https://api.nobitex.ir/v3/orderbook/USDTIRT",
+            headers=api_headers,
+            timeout=8,
+        )
+        if r.status_code == 200:
+            latest = r.json().get("lastTradePrice")
+            if latest:
+                rate = to_decimal(latest)
+                if rate >= Decimal("100000"):
+                    return rate
+    except Exception:
+        pass
+
+    # ۳. تترلند (واحد: تومان -> ضرب در ۱۰ برای ریال)
+    try:
+        r = requests.get(
+            "https://api.tetherland.com/currencies",
+            headers=api_headers,
+            timeout=8,
+        )
+        if r.status_code == 200:
+            toman = r.json().get("data", {}).get("currencies", {}).get("USDT", {}).get("price")
+            if toman:
+                rate = to_decimal(toman) * Decimal("10")
+                if rate >= Decimal("100000"):
+                    return rate
+    except Exception:
+        pass
+
+    # ۴. والکس (واحد: تومان -> ضرب در ۱۰ برای ریال)
+    try:
+        r = requests.get(
+            "https://api.wallex.ir/v1/markets",
+            headers=api_headers,
+            timeout=8,
+        )
+        if r.status_code == 200:
+            toman = (
+                r.json()
+                .get("result", {})
+                .get("symbols", {})
+                .get("USDTTMN", {})
+                .get("stats", {})
+                .get("lastPrice")
+            )
+            if toman:
+                rate = to_decimal(toman) * Decimal("10")
+                if rate >= Decimal("100000"):
+                    return rate
+    except Exception:
+        pass
+
+    print("هشدار: دریافت نرخ لحظه‌ای تتر ناموفق بود؛ استفاده از آخرین نرخ ذخیره‌شده.")
+    return fallback_rate
+
+
+def analyze_and_build_message(points: list, live_price: Decimal, prev_price, usdt_irr) -> str:
     first_24h_price = points[0][1]
     change_24h = Decimal("0.00")
     if first_24h_price > 0:
@@ -217,29 +301,51 @@ def analyze_and_build_line(points: list, live_price: Decimal, prev_price) -> str
     ref_price = prev_price if prev_price is not None else (points[-2][1] if len(points) >= 2 else first_24h_price)
 
     if live_price > ref_price:
-        icon = "🟢"
+        dot_icon = "🟢"
     elif live_price < ref_price:
-        icon = "🔴"
+        dot_icon = "🔴"
     else:
         short_ref = points[-5][1] if len(points) >= 5 else first_24h_price
         if live_price > short_ref:
-            icon = "🟢"
+            dot_icon = "🟢"
         elif live_price < short_ref:
-            icon = "🔴"
+            dot_icon = "🔴"
         else:
-            icon = "⚪️"
+            dot_icon = "⚪️"
 
-    sign = "+" if change_24h > 0 else ""
+    if change_24h > 0:
+        trend_icon = "📈"
+        sign = "+"
+    elif change_24h < 0:
+        trend_icon = "📉"
+        sign = ""
+    else:
+        trend_icon = "➖"
+        sign = ""
+
     pct_str = f"{sign}{change_24h:.2f}%"
     price_str = f"${format_price(live_price, decimals=6)}"
     now_str = datetime.now(IRAN_TZ).strftime("%H:%M")
 
-    return (
-        f"{LRM}{icon} <b>DOTO</b> "
-        f"<code>{html.escape(price_str)}</code> | "
-        f"24h: <code>{html.escape(pct_str)}</code> | "
-        f"🕒 {now_str}"
+    # خط اول: انگلیسی و کاملاً چپ‌به‌راست
+    line_usd = (
+        f"{LRM}{dot_icon} <b>DOTO</b>  "
+        f"<code>{html.escape(price_str)}</code>  |  "
+        f"{trend_icon} <code>{html.escape(pct_str)}</code>  |  "
+        f"⏱ <code>{now_str}</code>"
     )
+
+    # خط دوم: فارسی در کادر نقل‌قول تلگرام، کاملاً راست‌به‌چپ و بدون برعکس شدن عدد
+    if usdt_irr is not None and usdt_irr > 0:
+        doto_irr = (live_price * usdt_irr).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        irr_str = f"{int(doto_irr):,}"
+        line_irr = (
+            f"<blockquote>{RLM}🇮🇷 <b>قیمت به ریال:</b> "
+            f"{LRM}<code>{html.escape(irr_str)}</code>{LRM} ریال</blockquote>"
+        )
+        return f"{line_usd}\n{line_irr}"
+
+    return line_usd
 
 
 def send_telegram_message(text: str) -> None:
@@ -251,7 +357,7 @@ def send_telegram_message(text: str) -> None:
         "disable_web_page_preview": True,
         "reply_markup": {
             "inline_keyboard": [
-                [{"text": "⚡ Swap", "url": "https://dottone.online"}]
+                [{"text": "⚡ Swap", "url": SWAP_BUTTON_URL}]
             ]
         },
     }
@@ -260,7 +366,7 @@ def send_telegram_message(text: str) -> None:
         raise RuntimeError(f"خطای تلگرام (کد {response.status_code}): {response.text}")
 
 
-def run_once(prev_price):
+def run_once(prev_price, cached_usdt_irr):
     points = fetch_chart_points()
     latest_ts, live_price = points[-1]
 
@@ -270,13 +376,14 @@ def run_once(prev_price):
 
     if SKIP_IF_UNCHANGED and prev_price is not None and live_price == prev_price:
         print(f"قیمت تغییری نکرده است (${format_price(live_price)}). رد شد.")
-        return prev_price
+        return prev_price, cached_usdt_irr
 
-    message = analyze_and_build_line(points, live_price, prev_price)
+    usdt_irr = fetch_usdt_irr_rate(fallback_rate=cached_usdt_irr)
+    message = analyze_and_build_message(points, live_price, prev_price, usdt_irr)
     send_telegram_message(message)
-    save_state(live_price, latest_ts)
-    print(f"پیام تک‌خطی با موفقیت ارسال شد: ${format_price(live_price)}")
-    return live_price
+    save_state(live_price, latest_ts, usdt_irr)
+    print(f"پیام با موفقیت ارسال شد: ${format_price(live_price)} | USDT/IRR: {usdt_irr}")
+    return live_price, usdt_irr
 
 
 def main() -> None:
@@ -286,11 +393,19 @@ def main() -> None:
 
     state = load_state()
     prev_price = None
+    cached_usdt_irr = None
+
     if state.get("price"):
         try:
             prev_price = to_decimal(state["price"])
         except InvalidOperation:
             prev_price = None
+
+    if state.get("usdt_irr"):
+        try:
+            cached_usdt_irr = to_decimal(state["usdt_irr"])
+        except InvalidOperation:
+            cached_usdt_irr = None
 
     cycle = 0
     any_success = False
@@ -300,7 +415,7 @@ def main() -> None:
         started = time.monotonic()
 
         try:
-            prev_price = run_once(prev_price)
+            prev_price, cached_usdt_irr = run_once(prev_price, cached_usdt_irr)
             any_success = True
         except Exception as exc:
             print(f"[دور {cycle}] خطا: {exc}")
